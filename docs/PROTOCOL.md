@@ -44,7 +44,8 @@ GET /api/account/status
  "token":"<session-token>"}
 ```
 
-- 在线判定：`code == 0` 且 `online.Username` 非空。
+- 在线判定：`code == 0` 且 `online.Username` 非空。这只代表门户的记录，
+  不代表链路真的可用（见 4.6）。
 - 离线时返回非 0 code 或缺 `online` 对象（即使返回 302/HTML，也按离线处理）。
 
 ### 3.2 CSRF
@@ -109,6 +110,9 @@ GET /api/account/logout?token=<session-token>
 4. **无感知/MAC 认证**：部分端口在链路重连后会自动按 MAC 恢复；此时不需要凭据登录。
    登录页 `/api/config` 的 `auth_methods=account` 只表示网页登录方式，不代表 NAS 不支持 MAC。
 5. **验证码**：正常登录不需要；连续错误达到 `err_count_captcha` 后出现。
+6. **残留在线会话**：BRAS 已终止会话时，`msg` 仍可能是 `在线`，`dialCode` 变成
+   `Peer Terminate`（2026-11-17 实测）。不要只看 `code`/`Username`；脚本会用外部
+   80 端口探测复核（见 DESIGN 3.2）。
 
 ## 5. 解析注意事项
 
