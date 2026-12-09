@@ -7,8 +7,15 @@
 #
 # Safety contract:
 #   * credentials live in a root/user-only file, never in this script;
-#   * it only acts when /api/account/status shows no live session;
+#   * it only acts when /api/account/status shows no *usable* session: a
+#     portal "online" is confirmed with a low-cost probe, because after the
+#     BRAS ends a session the portal can keep reporting online (Peer
+#     Terminate, see docs/DESIGN.md 3.2);
 #   * it never posts a login while a session is live (that kills the session);
+#     a login while the portal still says "online" is only allowed after two
+#     consecutive probes see the BRAS redirect outside traffic to the login
+#     page -- positive evidence that no usable session exists -- and, when no
+#     WAN link reset preceded it, only if dialCode does not say ok:dialup;
 #   * it never solves captchas: a "code 2" answer stops it with a long backoff;
 #   * it never calls logout and never touches an existing session;
 #   * it writes only to /tmp; the credential file is the only persistent write.
@@ -26,6 +33,11 @@
 #   PORTAL_WAN_DEV     WAN interface on a gateway router (default empty)
 #   PORTAL_RECONNECT   1 = ifdown/ifup PORTAL_WAN_DEV on "device IP offline"
 #   PORTAL_STATE/LOG/BOUNCE/LOCK   /tmp paths
+#   PORTAL_PROBE_HOST  outside IPv4 for the health probe (default 1.1.1.1)
+#   PORTAL_HEALTH_PROBE  http (default) | off (legacy: trust the status API)
+#                        | stub (no network; see PORTAL_HEALTH_STUB)
+#   PORTAL_HEALTH_STUB   stub outcome: healthy | residual | unknown
+#   PORTAL_HEALTH_STUB_FILE  stub: read the outcome from this file instead
 
 set -u
 
@@ -39,6 +51,8 @@ LOG="${PORTAL_LOG:-/tmp/portal_autologin.log}"
 LOCK="${PORTAL_LOCK:-/tmp/portal_autologin.lock}"
 WAN_DEV="${PORTAL_WAN_DEV:-}"
 RECONNECT="${PORTAL_RECONNECT:-0}"
+PROBE_HOST="${PORTAL_PROBE_HOST:-1.1.1.1}"
+PROBE_MODE="${PORTAL_HEALTH_PROBE:-http}"
 
 say() {
     printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG"
@@ -90,9 +104,108 @@ json_field() {
 }
 
 is_online() {
-    resp=$(http_get /api/account/status)
-    [ "$(json_code "$resp")" = 0 ] || return 1
-    printf '%s' "$resp" | tr -d '\r' | grep -q '"Username"[[:space:]]*:[[:space:]]*"[^"]'
+    STATUS_RESP=$(http_get /api/account/status)
+    [ "$(json_code "$STATUS_RESP")" = 0 ] || return 1
+    printf '%s' "$STATUS_RESP" | tr -d '\r' |
+        grep -q '"Username"[[:space:]]*:[[:space:]]*"[^"]'
+}
+
+# One port-80 request to PROBE_HOST, bounded by $1 seconds. busybox nc has no
+# portable timeout flag, so a blackholed probe target must not be able to hang
+# a cron run. Output goes to a file in /tmp (the only write allowed here).
+probe_exchange() {
+    out="${PORTAL_PROBE_TMP:-/tmp/portal_autologin.probe.$$}"
+    rm -f "$out"
+    { printf 'GET / HTTP/1.0\r\nHost: %s\r\nConnection: close\r\n\r\n' "$PROBE_HOST"; sleep 3; } |
+        nc "$PROBE_HOST" 80 >"$out" 2>/dev/null &
+    pid=$!
+    n=0
+    while kill -0 "$pid" 2>/dev/null && [ "$n" -lt "$1" ]; do
+        sleep 1
+        n=$((n + 1))
+    done
+    kill "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+    cat "$out" 2>/dev/null | head -c 2048
+    rm -f "$out"
+}
+
+# Is the outside link really usable? While the BRAS does not know our MAC it
+# answers any port-80 request with a 302 to the login page; a live session
+# gets the site's own answer. Only a redirect to the login page counts as
+# evidence -- a timeout or a strange answer proves nothing and must never
+# trigger a reset.
+# Prints: auth | captive | unknown | skip
+probe_connectivity() {
+    case "$PROBE_MODE" in
+        stub)
+            value="${PORTAL_HEALTH_STUB:-healthy}"
+            if [ -n "${PORTAL_HEALTH_STUB_FILE:-}" ]; then
+                value=$(cat "$PORTAL_HEALTH_STUB_FILE" 2>/dev/null)
+            fi
+            case "$value" in
+                residual|captive) echo captive ;;
+                unknown) echo unknown ;;
+                *) echo auth ;;
+            esac
+            return 0
+            ;;
+        off)
+            echo skip
+            return 0
+            ;;
+    esac
+    resp=$(probe_exchange 8)
+    [ -n "$resp" ] || { echo unknown; return 0; }
+    loc=$(printf '%s' "$resp" | tr -d '\r' |
+        sed -n 's/^Location:[[:space:]]*\(.*\)$/\1/p' | head -n1)
+    if printf '%s' "$loc" | grep -q 'nasId=' ||
+        printf '%s' "$loc" | grep -qi 'login\.html'; then
+        echo captive
+        return 0
+    fi
+    echo auth
+}
+
+# Classify a portal-reported online session. Call only right after is_online
+# said yes (it reuses its STATUS_RESP). Sets SESSION_HEALTH and SESSION_DIAL.
+#   healthy  - the outside link answered normally
+#   residual - two probes in a row saw a captive redirect, or BRAS reported
+#              termination (e.g. Peer Terminate) and two probes in a row failed
+#   unknown  - no usable evidence; the caller must leave the session alone
+session_health() {
+    SESSION_DIAL=$(json_field "$STATUS_RESP" dialCode)
+    SESSION_PROBE=$(probe_connectivity)
+    case "$SESSION_PROBE" in
+        captive)
+            # Confirm once: a single intercepted request is not enough to
+            # justify touching a working session.
+            sleep 5
+            if [ "$(probe_connectivity)" = captive ]; then
+                SESSION_HEALTH=residual
+            else
+                SESSION_HEALTH=unknown
+            fi
+            ;;
+        auth|skip)
+            SESSION_HEALTH=healthy
+            ;;
+        *)
+            case "$SESSION_DIAL" in
+                ''|ok:dialup) SESSION_HEALTH=healthy ;;
+                *Terminate*|*terminate*)
+                    # Confirm once: if the portal already reports termination
+                    # and two consecutive outside probes fail, treat as stale.
+                    sleep 5
+                    case "$(probe_connectivity)" in
+                        auth|skip) SESSION_HEALTH=healthy ;;
+                        *) SESSION_HEALTH=residual ;;
+                    esac
+                    ;;
+                *) SESSION_HEALTH=unknown ;;
+            esac
+            ;;
+    esac
 }
 
 state_get() {
@@ -117,7 +230,8 @@ rotate_log() {
 # answers "device IP offline, reconnect" until then. Off by default outside a
 # gateway router; at most once per 15 minutes.
 wan_reconnect() {
-    [ "$RECONNECT" = 1 ] && [ -n "$WAN_DEV" ] || return 1
+    reason="${1:-device IP offline}"
+    [ "$RECONNECT" = 1 ] && [ -n "$WAN_DEV" ] || return 2
     now=$(date +%s)
     last=0
     [ -f "$BOUNCE" ] && last=$(sed -n '1p' "$BOUNCE" 2>/dev/null)
@@ -127,7 +241,7 @@ wan_reconnect() {
         return 1
     fi
     printf '%s\n' "$now" >"$BOUNCE"
-    say "portal reports the device IP is offline; reconnecting $WAN_DEV"
+    say "reconnecting $WAN_DEV ($reason)"
     ifdown "$WAN_DEV" 2>/dev/null
     sleep 3
     ifup "$WAN_DEV" 2>/dev/null
@@ -149,6 +263,20 @@ wait_online() {
         is_online && return 0
         sleep 5
         waited=$((waited + 5))
+    done
+    return 1
+}
+
+# Same wait, but a stale "online" does not count: status and probe must agree.
+# Wall clock, because each probe costs a few seconds of its own.
+wait_healthy_online() {
+    deadline=$(( $(date +%s) + $1 ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        if is_online; then
+            session_health
+            [ "$SESSION_HEALTH" = healthy ] && return 0
+        fi
+        sleep 5
     done
     return 1
 }
@@ -203,10 +331,27 @@ post_login() {
 }
 
 attempt_login() {
+    allow_stale="${1:-0}"
     now=$(date +%s)
     if is_online; then
-        state_set 0 0
-        return 0
+        if [ "$allow_stale" != 1 ]; then
+            state_set 0 0
+            return 0
+        fi
+        # run_once saw a stale session; look again so a session that came
+        # back in the meantime is not killed by a duplicate login.
+        session_health
+        case "$SESSION_HEALTH" in
+            healthy)
+                state_set 0 0
+                return 0
+                ;;
+            residual) : ;;
+            *)
+                say "session reports online but the probe is inconclusive; not logging in"
+                return 0
+                ;;
+        esac
     fi
 
     post_login
@@ -214,7 +359,13 @@ attempt_login() {
         0)
             state_set 0 0
             sleep 2
-            if is_online; then
+            if [ "$allow_stale" = 1 ]; then
+                if wait_healthy_online 15; then
+                    say "login OK and verified online (nas $nas)"
+                else
+                    say "portal accepted the login but outside traffic is still intercepted"
+                fi
+            elif is_online; then
                 say "login OK and verified online (nas $nas)"
             else
                 say "portal accepted the login but the session is not online yet"
@@ -274,16 +425,53 @@ run_once() {
     now=$(date +%s)
     [ "$now" -ge "$(state_get next)" ] || exit 0
 
+    stale=0
     if is_online; then
-        if [ "$(state_get fail)" != 0 ]; then
-            state_set 0 0
-            say "session is back, counters reset"
-        fi
-        exit 0
+        session_health
+        case "$SESSION_HEALTH" in
+            healthy)
+                if [ "$(state_get fail)" != 0 ]; then
+                    state_set 0 0
+                    say "session is back, counters reset"
+                fi
+                exit 0
+                ;;
+            residual)
+                stale=1
+                say "portal reports online but outside traffic is redirected to the login page (stale session, dialCode ${SESSION_DIAL:-none})"
+                if wan_reconnect "stale online session"; then
+                    if wait_healthy_online 60; then
+                        state_set 0 0
+                        say "stale session cleared after the WAN reconnect"
+                        exit 0
+                    fi
+                    say "session still stale after the WAN reconnect; trying one login"
+                else
+                    rc=$?
+                    if [ "$rc" = 1 ]; then
+                        say "stale session detected; WAN reconnect is throttled, leaving it for the next slot"
+                        exit 0
+                    fi
+                    # Without the link cycle there is no proof the old session
+                    # is gone. If the portal's own dialCode still says
+                    # ok:dialup it contradicts the probe, so do not risk a
+                    # duplicate login that could kill a live session.
+                    if [ "$SESSION_DIAL" = ok:dialup ]; then
+                        say "stale session detected but dialCode is ok:dialup; no WAN device to reset, not logging in (manual check needed)"
+                        exit 0
+                    fi
+                    say "stale session detected; no WAN device to reset, trying one login"
+                fi
+                ;;
+            *)
+                say "portal reports online but the connectivity probe is inconclusive (dialCode ${SESSION_DIAL:-none}); not acting"
+                exit 0
+                ;;
+        esac
     fi
 
     fail=$(state_get fail)
-    attempt_login
+    attempt_login "$stale"
 }
 
 show_status() {
@@ -291,7 +479,12 @@ show_status() {
         echo "portal:  not configured (set PORTAL_HOST)"
     else
         if is_online; then
-            echo "session: online"
+            session_health
+            case "$SESSION_HEALTH" in
+                healthy) echo "session: online" ;;
+                residual) echo "session: online but stale (outside traffic goes to the login page, dialCode ${SESSION_DIAL:-none})" ;;
+                *) echo "session: online (probe inconclusive, dialCode ${SESSION_DIAL:-none})" ;;
+            esac
         else
             echo "session: offline"
         fi
